@@ -12,7 +12,8 @@ const api = 'https://gitee.com/api/v5/repos/' + target;
 const origin = 'https://github.com/' + source + '/releases/download/global/';
 const mirror = 'https://gitee.com/' + target + '/releases/download/global/';
 const secret = process.env.GITEE_TOKEN;
-const uploadTimeout = 7800;
+const fillPlatform = process.env.GITEE_FILL_PLATFORM;
+const uploadTimeout = fillPlatform ? 3600 : 7800;
 const sha = data => createHash('sha256').update(data).digest('hex');
 const index = 'runtime-index.json';
 const platforms = ['win32-x64', 'linux-x64', 'darwin-x64', 'darwin-arm64'];
@@ -155,6 +156,14 @@ async function sync() {
   const description = list => body + '\n\n<!-- mirror-sha256 ' + receipt(list) + ' -->';
   const previous = await attachments();
   console.log('Existing attachments:', previous.size);
+  const fillName = archives[platforms.indexOf(fillPlatform)];
+  if (fillPlatform) {
+    check(fillName && process.env.GITHUB_EVENT_NAME === 'workflow_dispatch', 'Invalid archive repair request');
+    if (!release || previous.has(fillName)) {
+      console.log('No missing attachment to repair for', fillPlatform);
+      return;
+    }
+  }
   if (process.env.GITHUB_EVENT_NAME !== 'workflow_dispatch' && release &&
       files.every(n => previous.has(n)) && release.body.trim().replaceAll('\r\n','\n') === description(previous)) {
     console.log('Already synchronized', version); return;
@@ -163,6 +172,7 @@ async function sync() {
   // Check all source bytes before changing any destination files.
   const contents = new Map();
   for (const name of [index, ...files.slice(0,-1)]) {
+    if (fillPlatform && archives.includes(name) && name !== fillName) continue;
     const bytes = await readFile(origin, name, assets.get(name));
     check(bytes, 'GitHub digest mismatch ' + name);
     contents.set(name, bytes);
@@ -219,6 +229,12 @@ async function sync() {
       }
     }
     throw new Error('Gitee download verification failed ' + name);
+  }
+
+  // A repair worker is append-only. Only the final job may replace files or update metadata.
+  if (fillPlatform) {
+    if (!(await attachments()).has(fillName)) await upload(fillName, contents.get(fillName));
+    return;
   }
 
   // Gitee does not support an atomic swap. Keep originals until the whole batch verifies.
