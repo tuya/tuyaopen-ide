@@ -12,7 +12,7 @@ const api = 'https://gitee.com/api/v5/repos/' + target;
 const origin = 'https://github.com/' + source + '/releases/download/global/';
 const mirror = 'https://gitee.com/' + target + '/releases/download/global/';
 const secret = process.env.GITEE_TOKEN;
-const uploadTimeout = '7800';
+const uploadTimeout = 7800;
 const sha = data => createHash('sha256').update(data).digest('hex');
 const index = 'runtime-index.json';
 const platforms = ['win32-x64', 'linux-x64', 'darwin-x64', 'darwin-arm64'];
@@ -43,9 +43,11 @@ async function uploadFile(path, {name, bytes}) {
   const dir = mkdtempSync(join(tmpdir(), 'release-'));
   try {
     writeFileSync(join(dir, name), bytes);
+    // Drop connections that cannot finish this file before the timeout.
+    const minimumSpeed = Math.max(8192, Math.ceil(bytes.length / (uploadTimeout - 300)));
     const child = spawn('curl', ['-q', '--silent', '--show-error', '--output', '/dev/null',
       '--write-out', '%{http_code} %{size_upload} %{speed_upload}', '--http1.1',
-      '--connect-timeout', '30', '--max-time', uploadTimeout, '--speed-limit', '8192', '--speed-time', '180',
+      '--connect-timeout', '30', '--max-time', String(uploadTimeout), '--speed-limit', String(minimumSpeed), '--speed-time', '180',
       '--form', 'access_token=<-', '--form', 'file=@' + name, api + path],
       { cwd:dir, env:{PATH:process.env.PATH}, stdio:['pipe','pipe','inherit'] });
     let result = '';
