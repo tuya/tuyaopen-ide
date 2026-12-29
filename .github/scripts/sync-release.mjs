@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -37,16 +37,40 @@ async function request(url, options = {}) {
   throw new Error([options.method ?? 'GET', hostname, pathname, status].join(' '));
 }
 
-async function gitee(path, method = 'GET', fields = {}, file) {
+// Stream the multipart request from disk and keep the token off argv.
+async function uploadFile(path, {name, bytes}) {
+  const dir = mkdtempSync(join(tmpdir(), 'release-'));
+  try {
+    writeFileSync(join(dir, name), bytes);
+    const child = spawn('curl', ['-q', '--silent', '--show-error', '--output', '/dev/null',
+      '--write-out', '%{http_code} %{size_upload} %{speed_upload}', '--http1.1',
+      '--connect-timeout', '30', '--max-time', '900', '--speed-limit', '1024', '--speed-time', '60',
+      '--form', 'access_token=<-', '--form', 'file=@' + name, api + path],
+      { cwd:dir, env:{PATH:process.env.PATH}, stdio:['pipe','pipe','inherit'] });
+    let result = '';
+    child.stdout.on('data', data => { result += data; });
+    child.stdin.on('error', () => {});
+    child.stdin.end(secret);
+    const code = await new Promise((resolve,reject) => {
+      child.on('error',reject);
+      child.on('close',resolve);
+    });
+    const [status, size, speed] = result.split(' ');
+    console.log(name, 'HTTP', status, 'bytes', size, 'B/s', speed);
+    if (code) throw new Error('Upload transport failed: curl ' + code + ' ECONNRESET');
+    check(/^2\d\d$/.test(status), 'Upload failed HTTP ' + status);
+  } finally { rmSync(dir, {recursive:true,force:true}); }
+}
+
+async function gitee(path, method = 'GET', fields = {}) {
   const url = new URL(api + path);
   const options = { method, redirect: 'error' };
   if (method === 'GET' || method === 'DELETE') {
     url.searchParams.set('access_token', secret);
   } else {
-    const body = file ? new FormData() : new URLSearchParams();
+    const body = new URLSearchParams();
     body.set('access_token', secret);
     for (const [k,v] of Object.entries(fields)) body.set(k, v);
-    if (file) body.set('file', new Blob([file.bytes]), file.name);
     options.body = body;
   }
   const res = await request(url, options);
@@ -120,6 +144,7 @@ async function sync() {
   const receipt = list => sha(JSON.stringify([fingerprint, files.map(n => [list.get(n)?.id, list.get(n)?.size])]));
   const description = list => body + '\n\n<!-- mirror-sha256 ' + receipt(list) + ' -->';
   const previous = await attachments();
+  console.log('Existing attachments:', previous.size);
   if (process.env.GITHUB_EVENT_NAME !== 'workflow_dispatch' && release &&
       files.every(n => previous.has(n)) && release.body.trim().replaceAll('\r\n','\n') === description(previous)) {
     console.log('Already synchronized', version); return;
@@ -141,11 +166,14 @@ async function sync() {
       });
     }
   }
+  const pin = assets.get(index).digest.slice(7);
+  check(contents.get('install.ps1').toString().split(/\r?\n/).includes("$PINNED_MANIFEST_SHA256 = '" + pin + "'"), 'Wrong PowerShell installer pin');
+  check(contents.get('install.sh').toString().split(/\r?\n/).includes("PINNED_MANIFEST_SHA256='" + pin + "'"), 'Wrong shell installer pin');
   check((await github())?.fingerprint === fingerprint, 'Source changed during download');
   const fields = { tag_name:'global', name:'TuyaOpen CLI', prerelease:'false' };
   if (!release) {
     seedEmptyRepository();
-    for (const delay of [0, 5000, 15000]) {
+    for (const delay of [0, 15000]) {
       await sleep(delay);
       try {
         release = await gitee('/releases', 'POST', {...fields, target_commitish:'master', body});
@@ -159,16 +187,13 @@ async function sync() {
     check(release?.name === fields.name && release.tag_name === fields.tag_name, 'Could not create the global release');
   }
   const path = '/releases/' + id(release.id);
-  for (const name of files) {
-    const current = previous.get(name);
-    const expected = assets.get(name);
-    if (current && await readFile(mirror, name, expected)) continue;
-    if (current) await gitee(path + '/attach_files/' + id(current.id), 'DELETE');
+  async function upload(name, bytes) {
+    const expected = { size:bytes.length, digest:'sha256:' + sha(bytes) };
     console.log('Uploading', name);
     for (const delay of [0, 5000, 15000]) {
       await sleep(delay);
       try {
-        await gitee(path + '/attach_files', 'POST', {}, {name,bytes:contents.get(name)});
+        await uploadFile(path + '/attach_files', {name, bytes});
         break;
       } catch (err) {
         console.log(err.message);
@@ -176,18 +201,53 @@ async function sync() {
         if (delay === 15000 || !/ (5\d\d|429|TimeoutError|ECONNRESET)$/.test(err.message)) throw err;
       }
     }
-    let verified = false;
-    for (const delay of [2000, 8000, 20000]) {
+    for (const delay of [2000,8000,20000]) {
       await sleep(delay);
-      if (await readFile(mirror, name, expected)) { verified = true; break; }
+      if (await readFile(mirror, name, expected)) {
+        console.log('Verified', name);
+        return;
+      }
     }
-    check(verified, 'Gitee download verification failed ' + name);
+    throw new Error('Gitee download verification failed ' + name);
   }
-  const final = await attachments();
-  check(files.every(n => final.has(n)), 'Incomplete Gitee release');
-  check((await github())?.fingerprint === fingerprint, 'Source changed during sync');
-  const updated = await gitee(path, 'PATCH', {...fields, body:description(final)});
-  check(updated.tag_name === 'global' && updated.body.trim().replaceAll('\r\n','\n') === description(final), 'Gitee metadata mismatch');
+
+  // Gitee does not support an atomic swap. Keep originals until the whole batch verifies.
+  const rollback = new Map();
+  async function replace(name) {
+    const old = previous.get(name);
+    if (old) {
+      const res = await request(mirror + name);
+      const bytes = Buffer.from(await res.arrayBuffer());
+      check(bytes.length && bytes.length === Number(old.size), 'Could not preserve ' + name);
+      if ('sha256:' + sha(bytes) === assets.get(name).digest) return;
+      rollback.set(name, bytes);
+      await gitee(path + '/attach_files/' + id(old.id), 'DELETE');
+    }
+    await upload(name, contents.get(name));
+  }
+  try {
+    const result = await Promise.allSettled(archives.map(replace));
+    const failure = result.find(r => r.status === 'rejected');
+    if (failure) throw failure.reason;
+    for (const name of files.slice(archives.length)) await replace(name);
+    const final = await attachments();
+    check(files.every(n => final.has(n)), 'Incomplete Gitee release');
+    check((await github())?.fingerprint === fingerprint, 'Source changed during sync');
+    const updated = await gitee(path, 'PATCH', {...fields, body:description(final)});
+    check(updated.tag_name === 'global' && updated.body.trim().replaceAll('\r\n','\n') === description(final), 'Gitee metadata mismatch');
+  } catch (error) {
+    const failed = [];
+    for (const [name, bytes] of rollback) {
+      try {
+        const now = (await attachments()).get(name);
+        if (now?.id === previous.get(name).id) continue;
+        if (now) await gitee(path + '/attach_files/' + id(now.id), 'DELETE');
+        await upload(name, bytes);
+      } catch { failed.push(name); }
+    }
+    if (failed.length) console.error('Recovery incomplete, rerun sync for', failed.join(', '));
+    throw error;
+  }
   console.log('Verified all seven files for TuyaOpen CLI', version);
 }
 
