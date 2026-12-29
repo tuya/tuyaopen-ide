@@ -2,13 +2,17 @@ name: Mirror global release to Gitee
 on:
   release:
     types: [published, edited]
+  workflow_call:
+    secrets:
+      GITEE_TOKEN:
+        required: true
   workflow_dispatch:
     inputs:
       runner:
         description: 'Hosted runner for the upload'
         type: choice
         options: [ubuntu-latest, macos-latest]
-        default: ubuntu-latest
+        default: macos-latest
   schedule:
     # Uploading a replacement attachment alone may not trigger release.edited.
     - cron: '23 * * * *'
@@ -26,7 +30,7 @@ jobs:
       github.repository == 'tuya/tuyaopen-ide' &&
       ((github.event_name == 'release' && github.event.release.tag_name == 'global' && !github.event.release.draft) ||
        (github.event_name != 'release' && github.ref == 'refs/heads/master'))
-    runs-on: ${{ inputs.runner == 'macos-latest' && 'macos-latest' || 'ubuntu-latest' }}
+    runs-on: ${{ (github.event_name == 'release' || inputs.runner == 'ubuntu-latest') && 'ubuntu-latest' || 'macos-latest' }}
     timeout-minutes: 310
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2

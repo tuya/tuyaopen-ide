@@ -1,0 +1,21 @@
+name: Sync published global assets from master
+on:
+  workflow_run:
+    workflows: ['Mirror global release to Gitee']
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    # Only react to the public release signal. Never consume code or artifacts from the triggering run.
+    if: >-
+      github.repository == 'tuya/tuyaopen-ide' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.event == 'release' &&
+      github.event.workflow_run.head_branch == 'global' &&
+      github.event.workflow_run.conclusion == 'success'
+    uses: ./.github/workflows/sync-to-gitee.yml
+    secrets:
+      GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}

@@ -12,9 +12,7 @@ const api = 'https://gitee.com/api/v5/repos/' + target;
 const origin = 'https://github.com/' + source + '/releases/download/global/';
 const mirror = 'https://gitee.com/' + target + '/releases/download/global/';
 const secret = process.env.GITEE_TOKEN;
-// An existing release tag may refer to the older 35-minute job definition.
-const triggeredByRelease = process.env.GITHUB_EVENT_NAME === 'release';
-const uploadTimeout = triggeredByRelease ? '1600' : '7800';
+const uploadTimeout = '7800';
 const sha = data => createHash('sha256').update(data).digest('hex');
 const index = 'runtime-index.json';
 const platforms = ['win32-x64', 'linux-x64', 'darwin-x64', 'darwin-arm64'];
@@ -124,9 +122,14 @@ async function readFile(base, name, expected) {
 }
 
 async function sync() {
+  // The fixed global tag still runs its original 35-minute job. Let its completion
+  // trigger the long-running workflow on master, even for a freshly edited release.
+  if (process.env.GITHUB_EVENT_NAME === 'release') {
+    console.log('Release event received. Sync published global assets from master will verify and mirror the files.');
+    return;
+  }
   check(secret && process.env.GITHUB_TOKEN, 'Missing sync credentials');
-  // Asset uploads and renames can each produce an edit event.
-  if (triggeredByRelease) await sleep(30000);
+  if (process.env.GITHUB_EVENT_NAME === 'workflow_run') await sleep(30000);
   const src = await github();
   if (!src) {
     check(Array.isArray(await gitee('/releases?per_page=1')), 'Gitee access failed');
@@ -178,7 +181,7 @@ async function sync() {
   const fields = { tag_name:'global', name:'TuyaOpen CLI', prerelease:'false' };
   if (!release) {
     seedEmptyRepository();
-    for (const delay of (triggeredByRelease ? [0] : [0, 15000])) {
+    for (const delay of [0, 15000]) {
       await sleep(delay);
       try {
         release = await gitee('/releases', 'POST', {...fields, target_commitish:'master', body});
@@ -203,7 +206,7 @@ async function sync() {
       } catch (err) {
         console.log(err.message);
         if ((await attachments()).has(name)) break;
-        if (triggeredByRelease || delay === 15000 || !/ (5\d\d|429|TimeoutError|ECONNRESET)$/.test(err.message)) throw err;
+        if (delay === 15000 || !/ (5\d\d|429|TimeoutError|ECONNRESET)$/.test(err.message)) throw err;
       }
     }
     for (const delay of [2000,8000,20000]) {
