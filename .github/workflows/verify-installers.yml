@@ -1,0 +1,41 @@
+name: Verify published CLI installers
+on:
+  workflow_dispatch:
+  release:
+    types: [published, edited]
+permissions: {}
+jobs:
+  install:
+    if: github.repository == 'tuya/tuyaopen-ide' && (github.event_name == 'workflow_dispatch' || (github.event.release.tag_name == 'global' && !github.event.release.draft))
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - name: Install on Windows and verify persistence in another PowerShell process
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Get-Command tuyaopen-cli -ErrorAction SilentlyContinue) { throw 'Expected a clean runner' }
+          irm https://github.com/tuya/tuyaopen-ide/releases/download/global/install.ps1 | iex
+          $bin = Join-Path $HOME '.tuya-emb\bin'
+          $user = [Environment]::GetEnvironmentVariable('Path', 'User')
+          if (($user -split ';') -notcontains $bin) { throw 'Missing persistent user PATH' }
+          $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + $user
+          $result = powershell.exe -NoProfile -NonInteractive -Command 'tuyaopen-cli --version' | ConvertFrom-Json
+          $index = irm https://github.com/tuya/tuyaopen-ide/releases/download/global/runtime-index.json
+          if ($index -is [string]) { $index = $index | ConvertFrom-Json }
+          if (!$result.ok -or $result.data.version -ne $index.runtimeVersion) { throw 'Unexpected CLI version' }
+          Write-Host "Verified persistent PATH and CLI $($result.data.version)"
+      - name: Install on Linux and check the launcher
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/tuya/tuyaopen-ide/releases/download/global/install.sh | sh
+          export PATH="$HOME/.tuya-emb/bin:$PATH"
+          version=$(curl -fsSL https://github.com/tuya/tuyaopen-ide/releases/download/global/runtime-index.json | jq -er .runtimeVersion)
+          tuyaopen-cli --version | jq -e --arg v "$version" '.ok and .data.version == $v'
