@@ -43,7 +43,7 @@ async function gitee(path, method = 'GET', fields = {}, file) {
   if (method === 'GET' || method === 'DELETE') {
     url.searchParams.set('access_token', secret);
   } else {
-    const body = new FormData();
+    const body = file ? new FormData() : new URLSearchParams();
     body.set('access_token', secret);
     for (const [k,v] of Object.entries(fields)) body.set(k, v);
     if (file) body.set('file', new Blob([file.bytes]), file.name);
@@ -145,7 +145,18 @@ async function sync() {
   const fields = { tag_name:'global', name:'TuyaOpen CLI', prerelease:'false' };
   if (!release) {
     seedEmptyRepository();
-    release = await gitee('/releases', 'POST', {...fields, target_commitish:'master', body});
+    for (const delay of [0, 5000, 15000]) {
+      await sleep(delay);
+      try {
+        release = await gitee('/releases', 'POST', {...fields, target_commitish:'master', body});
+      } catch (err) {
+        console.log(err.message);
+        release = (await gitee('/releases?per_page=100')).find(r => r.tag_name === 'global');
+        if (!release && !/ (5\d\d|429|TimeoutError|ECONNRESET)$/.test(err.message)) throw err;
+      }
+      if (release) break;
+    }
+    check(release?.name === fields.name && release.tag_name === fields.tag_name, 'Could not create the global release');
   }
   const path = '/releases/' + id(release.id);
   for (const name of files) {
@@ -154,7 +165,17 @@ async function sync() {
     if (current && await readFile(mirror, name, expected)) continue;
     if (current) await gitee(path + '/attach_files/' + id(current.id), 'DELETE');
     console.log('Uploading', name);
-    await gitee(path + '/attach_files', 'POST', {}, {name,bytes:contents.get(name)});
+    for (const delay of [0, 5000, 15000]) {
+      await sleep(delay);
+      try {
+        await gitee(path + '/attach_files', 'POST', {}, {name,bytes:contents.get(name)});
+        break;
+      } catch (err) {
+        console.log(err.message);
+        if ((await attachments()).has(name)) break;
+        if (delay === 15000 || !/ (5\d\d|429|TimeoutError|ECONNRESET)$/.test(err.message)) throw err;
+      }
+    }
     let verified = false;
     for (const delay of [2000, 8000, 20000]) {
       await sleep(delay);
