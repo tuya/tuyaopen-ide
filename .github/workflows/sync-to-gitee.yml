@@ -66,8 +66,25 @@ jobs:
           ref: master
           persist-credentials: false
           fetch-depth: 0
+      - name: Restore the last verified attachment receipt
+        id: receipt
+        if: github.event_name != 'release'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .global-receipt
+          key: gitee-global-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: gitee-global-v1-
       - name: Check release and mirror verified files
         env:
+          GITEE_RECEIPT_PATH: .global-receipt
           GITHUB_TOKEN: ${{ github.token }}
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
         run: node .github/scripts/sync-release.mjs
+      - name: Save the verified attachment receipt
+        if: >-
+          github.event_name != 'release' && hashFiles('.global-receipt') != '' &&
+          steps.receipt.outputs.cache-matched-key != format('gitee-global-v1-{0}', hashFiles('.global-receipt'))
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .global-receipt
+          key: gitee-global-v1-${{ hashFiles('.global-receipt') }}
