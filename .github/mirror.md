@@ -19,8 +19,10 @@ The job validates both installer pins and every platform digest before promotion
 3. Gitee exposes separate release updates. Moving the old release aside and
    assigning `global` to the new one takes two requests. A brief 404 or stale
    cache response is possible. Clients spanning the switch may need to retry.
-4. The workflow checks the promoted IDs, index and installers and saves a
-   receipt. The old release remains available for recovery until the next update
+4. The workflow downloads all seven public URLs in parallel, verifies each
+   SHA-256 and rechecks release and attachment IDs before saving a receipt.
+   A persistent mismatch or a 15-minute download timeout triggers recovery.
+   The job defers promotion if less than 25 minutes remain in its script budget. The old release remains available for recovery until the next update
    reuses it. At most two managed releases are needed.
 
 ## Recovery
@@ -28,8 +30,10 @@ The job validates both installer pins and every platform digest before promotion
 - If Gitee rejects or ignores the inactive tag change, investigate the API
   response before retrying. Do not remove the live archives to force an update.
 - For a slow link, run **Mirror global release to Gitee** on master with
-  **fill_missing** to upload missing staged archives on separate runners.
-  The final job verifies the whole set before switching.
+  **fill_missing** to refresh missing or outdated archives on separate runners.
+  One job reserves the staging ID, tag and source fingerprint. Each worker
+  verifies its archive by digest. The final job verifies the same reservation
+  and the whole set before switching.
 - If promotion fails, the workflow checks actual release ownership before
   attempting recovery. If a runner stops in the gap, rerun the same workflow
   without **fill_missing**. It restores the previous release into a vacant

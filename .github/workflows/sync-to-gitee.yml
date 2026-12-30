@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       fill_missing:
-        description: 'Fill missing staging archives on separate runners before verification and promotion'
+        description: 'Refresh missing or outdated staging archives on separate runners before verification and promotion'
         type: boolean
         default: false
       runner:
@@ -29,10 +29,30 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  fill:
+  prepare:
     if: >-
       github.repository == 'tuya/tuyaopen-ide' && github.ref == 'refs/heads/master' &&
       github.event_name == 'workflow_dispatch' && inputs.fill_missing
+    runs-on: ubuntu-latest
+    timeout-minutes: 310
+    outputs:
+      target: ${{ steps.stage.outputs.target }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: master
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Reserve one staging release for all platforms
+        id: stage
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_PREPARE_FILL: '1'
+        run: node .github/scripts/sync-release.mjs
+  fill:
+    needs: prepare
+    if: needs.prepare.outputs.target != ''
     strategy:
       fail-fast: false
       matrix:
@@ -44,17 +64,19 @@ jobs:
         with:
           ref: master
           persist-credentials: false
-      - name: Fill missing archive only
+      - name: Verify or replace this staged archive
         env:
           GITHUB_TOKEN: ${{ github.token }}
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_FILL_TARGET: ${{ needs.prepare.outputs.target }}
           GITEE_FILL_LONG_RETRY: '1'
           GITEE_FILL_PLATFORM: ${{ matrix.platform }}
         run: node .github/scripts/sync-release.mjs
   mirror:
-    needs: fill
+    needs: [prepare, fill]
     if: >-
-      !cancelled() && (needs.fill.result == 'success' || needs.fill.result == 'skipped') &&
+      !cancelled() && (needs.prepare.result == 'success' || needs.prepare.result == 'skipped') &&
+      (needs.fill.result == 'success' || needs.fill.result == 'skipped') &&
       github.repository == 'tuya/tuyaopen-ide' &&
       ((github.event_name == 'release' && github.event.release.tag_name == 'global' && !github.event.release.draft) ||
        (github.event_name != 'release' && github.ref == 'refs/heads/master'))
@@ -76,6 +98,7 @@ jobs:
           restore-keys: gitee-global-v1-
       - name: Check release and mirror verified files
         env:
+          GITEE_FILL_TARGET: ${{ needs.prepare.outputs.target }}
           GITEE_RECEIPT_PATH: .global-receipt
           GITHUB_TOKEN: ${{ github.token }}
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}

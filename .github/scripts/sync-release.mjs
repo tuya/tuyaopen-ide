@@ -1,7 +1,7 @@
 import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -45,7 +45,7 @@ async function request(url, options = {}) {
       await res.body?.cancel();
       if (status < 500 && status !== 429) break;
     } catch (error) { status = error.cause?.code ?? error.name; }
-    if (options.method && options.method !== 'GET') break;
+    if (options.signal?.aborted || (options.method && options.method !== 'GET')) break;
     await sleep(3000 * (attempt + 1));
   }
   const { hostname, pathname } = new URL(url);
@@ -143,6 +143,23 @@ async function readFile(base, name, expected) {
   return data;
 }
 
+// Stream the public downloads so four archive checks do not buffer four more copies.
+async function publicMatches(base, name, expected, signal) {
+  const res = await request(base + name, {allow404:true, signal});
+  if (res.status === 404) {
+    await res.body?.cancel();
+    return false;
+  }
+  const hash = createHash('sha256');
+  let size = 0;
+  for await (const chunk of res.body) {
+    size += chunk.length;
+    if (size > expected.size) return false;
+    hash.update(chunk);
+  }
+  return size === expected.size && 'sha256:' + hash.digest('hex') === expected.digest;
+}
+
 const pathOf = release => '/releases/' + id(release.id);
 const downloads = release => mirror + release.tag_name + '/';
 
@@ -217,10 +234,22 @@ export async function sync(send = uploadFile, wait = sleep) {
   }
   check(secret && process.env.GITHUB_TOKEN, 'Missing sync credentials');
   if (process.env.GITHUB_EVENT_NAME === 'workflow_run') await wait(30000);
-  const state = await recover();
+  const preparing = process.env.GITEE_PREPARE_FILL === '1';
+  const fillName = archives[platforms.indexOf(fillPlatform)];
+  if (fillPlatform || preparing) {
+    check(process.env.GITHUB_EVENT_NAME === 'workflow_dispatch' &&
+      (preparing ? !fillPlatform : !!fillName), 'Invalid fill request');
+  }
+  // Matrix workers may only touch one archive on the slot reserved by the coordinator.
+  const reservation = process.env.GITEE_FILL_TARGET;
+  const state = fillName ? await inventory() : await recover();
   const src = await github();
-  if (!src) return;
+  if (!src) { check(!fillName && !reservation, 'Source disappeared during fill'); return; }
   const {assets, body, fingerprint, files} = src;
+  if (fillName || reservation) {
+    check(state.stage && reservation === state.stage.id + '-' + state.stage.tag_name + '-' + fingerprint,
+      'Staging slot or source changed before parallel upload');
+  }
   const contents = new Map();
   async function download(name) {
     const bytes = await readFile(origin,name,assets.get(name));
@@ -242,7 +271,7 @@ export async function sync(send = uploadFile, wait = sleep) {
   const previous = live && await attachments(live);
   const managed = name => files.includes(name) || /^runtime-version-\d+\.\d+\.\d+\.txt$/.test(name);
   if (previous) check([...previous.keys()].every(managed),'Unmanaged global attachment');
-  const receipt = (release,list) => sha(JSON.stringify([fingerprint,release.id,
+  const receipt = (release,list) => sha(JSON.stringify(['public-sha256-v2',fingerprint,release.id,
     files.map(n => [n,id(list.get(n)?.id),list.get(n).size])]));
   const receiptPath = process.env.GITEE_RECEIPT_PATH;
   const complete = list => files.every(n => Number(list.get(n)?.size) === assets.get(n).size);
@@ -252,7 +281,7 @@ export async function sync(send = uploadFile, wait = sleep) {
     if (receiptPath) writeFileSync(receiptPath,receipt(release,list));
     console.log('Verified',files.length,'files for TuyaOpen CLI',version);
   };
-  if (live && complete(previous)) {
+  if (!fillName && live && complete(previous)) {
     const before = receipt(live,previous);
     if (receiptPath && process.env.GITHUB_EVENT_NAME !== 'workflow_dispatch' && matchesBody(live)) {
       try {
@@ -268,23 +297,23 @@ export async function sync(send = uploadFile, wait = sleep) {
       await assertSource();
       check((await inventory()).live?.id === live.id && receipt(live,await attachments(live)) === before,
         'Live release changed');
-      if (fillPlatform) return;
+      if (preparing) return;
       if (!matchesBody(live)) await move(live,'global',title,body);
       return save(live,previous);
     }
   }
-  const fillName = archives[platforms.indexOf(fillPlatform)];
-  if (fillPlatform) check(fillName && process.env.GITHUB_EVENT_NAME === 'workflow_dispatch','Invalid fill request');
   const pin = assets.get(index).digest.slice(7);
   for (const name of ['install.ps1','install.sh']) {
     const prefix = name === 'install.sh' ? 'PINNED_MANIFEST_SHA256=' : '$PINNED_MANIFEST_SHA256 = ';
     check((await download(name)).toString().split(/\r?\n/).includes(prefix + "'" + pin + "'"),'Wrong installer pin');
   }
-  for (const name of archives) if (!fillName || fillName === name) await download(name);
+  if (!preparing) {
+    for (const name of fillName ? [fillName] : archives) await download(name);
+  }
   await assertSource();
-  let stage = await prepareStage(state);
+  let stage = reservation ? state.stage : await prepareStage(state);
   // Probe on the spare before long uploads. Fill workers never move a tag.
-  if (!fillName) {
+  if (!reservation) {
     stage = await move(stage,slots.find(t => t !== stage.tag_name),stageTitle,stageTitle);
     const probe = await inventory();
     check(probe.stage?.id === stage.id && probe.stage.tag_name === stage.tag_name &&
@@ -293,17 +322,23 @@ export async function sync(send = uploadFile, wait = sleep) {
   const staged = await attachments(stage);
   check([...staged.keys()].every(managed),
     'Unmanaged staging attachment');
+  if (preparing) {
+    appendFileSync(process.env.GITHUB_OUTPUT, 'target=' + id(stage.id) + '-' + stage.tag_name + '-' + fingerprint + '\n');
+    return;
+  }
   const verified = new Map();
   async function put(name) {
     const old = staged.get(name);
     const expected = assets.get(name);
     if (old) {
-      if (fillName) return;
       if (await readFile(downloads(stage),name,expected)) {
         verified.set(name,id(old.id));
         return;
       }
-      check((await inventory()).stage?.id === stage.id && (await attachments(stage)).get(name)?.id === old.id,
+      await assertSource();
+      const currentStage = (await inventory()).stage;
+      check(currentStage?.id === stage.id && currentStage.tag_name === stage.tag_name &&
+        (await attachments(stage)).get(name)?.id === old.id,
         'Staging attachment changed');
       await gitee(pathOf(stage) + '/attach_files/' + id(old.id),'DELETE');
     }
@@ -351,26 +386,34 @@ export async function sync(send = uploadFile, wait = sleep) {
       'Live attachments changed during upload');
   }
   await assertSource();
+  // The mirror job has 310 minutes. Leave time for verification and recovery.
+  check(Date.now() - startedAt < 285 * 60000, 'Insufficient time for promotion; rerun to reuse staging');
   try {
     if (live) await move(live,slots.find(t => t !== stage.tag_name),backupTitle,live.body);
     await move(stage,'global',title,body);
   } catch (err) {
     if ((await recover()).live?.id !== stage.id) throw err;
   }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15 * 60000);
   try {
     const active = (await inventory()).live;
     check(active?.id === stage.id && matchesBody(active),'Promotion not confirmed');
     check(receipt(active,await attachments(active)) === receipt(stage,final),'Published attachments changed');
-    // Keep large transfers off the cutover path. Their IDs and SHA-256 were checked in staging.
-    for (const name of [index,'install.sh','install.ps1']) {
-      let ok = false;
+    // A staged asset can be correct while the global URL still serves a stale or missing file.
+    // Retry only mismatches and 404s; request() already bounds transport retries.
+    await Promise.all(files.map(async name => {
       for (const delay of [0,3000,12000]) {
-        await wait(delay);
-        if (await readFile(downloads(active),name,assets.get(name))) { ok = true; break; }
+        await wait(delay, undefined, {signal:controller.signal});
+        if (await publicMatches(downloads(active),name,assets.get(name),controller.signal)) return;
       }
-      check(ok,'Public download mismatch ' + name);
-    }
+      throw new Error('Public download mismatch ' + name);
+    }));
+    const confirmed = (await inventory()).live;
+    check(confirmed?.id === active.id && matchesBody(confirmed) &&
+      receipt(active,await attachments(active)) === receipt(stage,final),'Release changed during public verification');
   } catch (error) {
+    controller.abort();
     const snapshot = await inventory();
     if (live && snapshot.live?.id === stage.id && snapshot.backup?.id === live.id) {
       try {
@@ -380,6 +423,8 @@ export async function sync(send = uploadFile, wait = sleep) {
       }
     }
     throw error;
+  } finally {
+    clearTimeout(timer);
   }
   save(stage,final);
 }

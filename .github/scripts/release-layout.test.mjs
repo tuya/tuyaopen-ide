@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { test } from 'node:test';
@@ -53,6 +53,7 @@ test('seven fixed files, index last, independent of notes and obsolete marker', 
 });
 
 async function fixture(t, info = manifest, extra = {}) {
+  const scratch = tmpdir();
   const env = process.env;
   process.env = { GITHUB_EVENT_NAME: 'schedule', GITEE_TOKEN: 'test', GITHUB_TOKEN: 'test', ...extra };
   t.after(() => {
@@ -79,6 +80,7 @@ async function fixture(t, info = manifest, extra = {}) {
     live: () => releases.find((r) => r.tag_name === 'global'),
   };
   t.mock.method(globalThis, 'fetch', async (input, options) => {
+    options.signal?.throwIfAborted();
     const { hostname, pathname } = new URL(input);
     if (hostname === 'api.github.com') return Response.json(src);
     const missing = () => new Response(null, { status: 404 });
@@ -88,6 +90,10 @@ async function fixture(t, info = manifest, extra = {}) {
       if (hostname === 'gitee.com') state.mirrorReads++;
       const rel = releases.find((r) => r.tag_name === tag);
       const value = hostname === 'github.com' ? data.get(name) : rows.get(rel?.id)?.get(name)?.value;
+      if (hostname === 'gitee.com' && tag === 'global' && rel?.id === 2 && state.publicRead) {
+        const response = state.publicRead(name, value);
+        if (response) return response;
+      }
       if (state.badLive && rel?.id === 2 && tag === 'global' && name === index) return missing();
       if (state.corrupt === name && tag !== 'global') return new Response('corrupt');
       return value === undefined ? missing() : new Response(value);
@@ -132,6 +138,19 @@ async function fixture(t, info = manifest, extra = {}) {
     rows.get(rid).set(name, { id: seq++, name, value: bytes.toString() });
   };
   state.run = () => sync(send, async () => {});
+  if (extra.GITEE_FILL_PLATFORM) {
+    const dir = mkdtempSync(join(scratch, 'tuya-stage-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    process.env.GITHUB_OUTPUT = join(dir, 'outputs');
+    delete process.env.GITEE_FILL_PLATFORM;
+    process.env.GITEE_PREPARE_FILL = '1';
+    const coordinator = await import('./sync-release.mjs?prepare=' + encodeURIComponent(t.name));
+    await coordinator.sync(send, async () => {});
+    delete process.env.GITEE_PREPARE_FILL;
+    process.env.GITEE_FILL_PLATFORM = extra.GITEE_FILL_PLATFORM;
+    process.env.GITEE_FILL_TARGET = readFileSync(process.env.GITHUB_OUTPUT, 'utf8').trim().split('=')[1];
+    assert.match(process.env.GITEE_FILL_TARGET, /^2-tuya-runtime-[ab]-[a-f0-9]{64}$/);
+  }
   return state;
 }
 
@@ -274,4 +293,124 @@ test('an untrusted installer pin cannot start a switch', async (t) => {
   Object.assign(s.src, source(s.data));
   await assert.rejects(s.run(), /installer pin/);
   assert.deepEqual(s.writes, []);
+});
+
+const linux = platforms['linux-x64'].file;
+for (const [name, failure] of [
+  ['404', () => new Response(null, { status: 404 })],
+  ['same-size corruption', (value) => new Response('x'.repeat(value.length))],
+]) {
+  test('public archive ' + name + ' restores the old live release without saving a receipt', async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'tuya-receipt-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const receipt = join(dir, 'receipt');
+    const s = await fixture(t, manifest, { GITEE_RECEIPT_PATH: receipt });
+    s.publicRead = (file, value) => (file === linux ? failure(value) : undefined);
+    await assert.rejects(s.run(), /Public download mismatch/);
+    assert.equal(s.live(), s.old);
+    assert.equal(existsSync(receipt), false);
+    s.publicRead = undefined;
+    await s.run();
+    assert.equal(s.live().id, 2);
+    assert.equal(existsSync(receipt), true);
+  });
+}
+
+test('public verification retries only the stale URL and covers all seven files', async (t) => {
+  const s = await fixture(t);
+  const reads = new Map();
+  s.publicRead = (name) => {
+    reads.set(name, (reads.get(name) || 0) + 1);
+    if (name === linux && reads.get(name) === 1) return new Response(null, { status: 404 });
+  };
+  await s.run();
+  for (const name of s.data.keys()) assert.equal(reads.get(name), name === linux ? 2 : 1);
+});
+
+test('fill replaces only a stale same-sized platform archive, preserving matching bytes', async (t) => {
+  const s = await fixture(t, manifest, {
+    GITHUB_EVENT_NAME: 'workflow_dispatch',
+    GITEE_FILL_PLATFORM: 'linux-x64',
+  });
+  await s.run();
+  const rows = s.rows.get(2);
+  rows.get(linux).value = 'x'.repeat(s.data.get(linux).length);
+  rows.set('install.sh', { id: 333, name: 'install.sh', value: 'old' });
+  await s.run();
+  await s.run();
+  assert.equal(rows.get(linux).value, s.data.get(linux));
+  assert.deepEqual(s.sent, [linux, linux]);
+  assert.equal(rows.get('install.sh').value, 'old');
+  assert.equal(s.live(), s.old);
+});
+
+test('four workers refresh one reserved slot without retagging it', async (t) => {
+  const s = await fixture(t, manifest, {
+    GITHUB_EVENT_NAME: 'workflow_dispatch',
+    GITEE_FILL_PLATFORM: 'linux-x64',
+  });
+  const rows = s.rows.get(2);
+  let id = 900;
+  for (const name of files.keys()) rows.set(name, { id: id++, name, value: 'old' });
+  s.writes.length = 0;
+  const workers = [];
+  for (const platform of Object.keys(platforms)) {
+    process.env.GITEE_FILL_PLATFORM = platform;
+    const worker = await import('./sync-release.mjs?parallel=' + platform);
+    workers.push(worker);
+  }
+  const send = async (path, { name, bytes }) => {
+    assert.equal(path, '/releases/2/attach_files');
+    rows.set(name, { id: id++, name, value: bytes.toString() });
+  };
+  await Promise.all(workers.map((worker) => worker.sync(send, async () => {})));
+  assert.deepEqual(s.writes, Array(4).fill(['DELETE', 2]));
+  for (const [name, bytes] of files) assert.equal(rows.get(name).value, bytes);
+  assert.equal(s.live(), s.old);
+  delete process.env.GITEE_FILL_PLATFORM;
+  const finalizer = await import('./sync-release.mjs?finalizer');
+  await finalizer.sync(send, async () => {});
+  assert.equal(s.live().id, 2);
+  assert.equal(s.rows.get(2).size, 7);
+});
+
+test('fill refuses a changed source or a different reservation', async (t) => {
+  const s = await fixture(t, manifest, {
+    GITHUB_EVENT_NAME: 'workflow_dispatch',
+    GITEE_FILL_PLATFORM: 'linux-x64',
+  });
+  s.writes.length = 0;
+  s.src.id++;
+  await assert.rejects(s.run(), /source changed/);
+  s.src.id--;
+  s.releases[1].id = 42;
+  await assert.rejects(s.run(), /slot/);
+  assert.deepEqual(s.sent, []);
+  assert.deepEqual(s.writes, []);
+});
+test('an attachment replaced during public verification blocks the receipt', async (t) => {
+  const s = await fixture(t);
+  s.publicRead = (name) => {
+    if (name === linux) s.rows.get(2).get(name).id = 12345;
+  };
+  await assert.rejects(s.run(), /changed during public verification/);
+  assert.equal(s.live(), s.old);
+});
+test('defer the switch when there is no time left to verify and recover', async (t) => {
+  const s = await fixture(t);
+  const late = Date.now() + 286 * 60000;
+  t.mock.method(Date, 'now', () => late);
+  await assert.rejects(s.run(), /Insufficient time/);
+  assert.equal(s.live(), s.old);
+  assert.equal(s.rows.get(2).size, 7);
+});
+test('a public verification timeout restores the old release', async (t) => {
+  const s = await fixture(t);
+  const original = setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+    if (ms === 15 * 60000) queueMicrotask(fn);
+    return original(fn, ms, ...args);
+  });
+  await assert.rejects(s.run(), /AbortError/);
+  assert.equal(s.live(), s.old);
 });
