@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       fill_missing:
-        description: 'Use a separate hosted runner for each missing archive before the full sync'
+        description: 'Fill missing staging archives on separate runners before verification and promotion'
         type: boolean
         default: false
       runner:
