@@ -1,6 +1,7 @@
+import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -27,7 +28,11 @@ const sha = data => createHash('sha256').update(data).digest('hex');
 const index = 'runtime-index.json';
 const platforms = ['win32-x64', 'linux-x64', 'darwin-x64', 'darwin-arm64'];
 const archives = platforms.map(p => 'tuya-emb-runtime-' + p + (p === 'win32-x64' ? '.zip' : '.tar.gz'));
-const files = [...archives, 'install.ps1', 'install.sh', index];
+const marker = /^runtime-version-(\d+\.\d+\.\d+)\.txt$/;
+const sentence = 'Use TuyaOpen CLI to build and manage TuyaOpen projects on Windows, Linux, and macOS.';
+export function obsoleteMarkers(attachments, files) {
+  return [...attachments.values()].filter(a => marker.test(a.name) && !files.includes(a.name));
+}
 const check = (ok, reason) => { if (!ok) throw new Error(reason); };
 const id = value => { check(Number.isSafeInteger(value) && value > 0, 'Invalid ID'); return value; };
 
@@ -56,7 +61,7 @@ async function uploadFile(path, {name, bytes}, lastAttempt) {
     // Drop connections that cannot finish this file before the timeout.
     const { seconds:uploadTimeout, speed:minimumSpeed } = uploadWindow(bytes.length, lastAttempt);
     console.log('Upload window', name, uploadTimeout, 'seconds, minimum', minimumSpeed, 'B/s');
-    const child = spawn('curl', ['-q', '--silent', '--show-error', '--output', '/dev/null',
+    const child = spawn('curl', ['-q', '--silent', '--show-error', '--output', 'response.json',
       '--write-out', '%{http_code} %{size_upload} %{speed_upload}', '--http1.1',
       '--connect-timeout', '30', '--max-time', String(uploadTimeout), '--speed-limit', String(minimumSpeed), '--speed-time', '180',
       '--form', 'access_token=<-', '--form', 'file=@' + name, api + path],
@@ -73,6 +78,11 @@ async function uploadFile(path, {name, bytes}, lastAttempt) {
     console.log(name, 'HTTP', status, 'bytes', size, 'B/s', speed);
     if (code) throw new Error('Upload transport failed: curl ' + code + ' ECONNRESET');
     check(/^2\d\d$/.test(status), 'Upload failed HTTP ' + status);
+    // A matching filename alone cannot establish ownership for rollback.
+    try {
+      const row = JSON.parse(readFileSync(join(dir,'response.json'),'utf8'));
+      if (row.name === name) return id(row.id);
+    } catch { /* An unconfirmed upload can be verified but must never be deleted. */ }
   } finally { rmSync(dir, {recursive:true,force:true}); }
 }
 
@@ -98,19 +108,32 @@ async function github() {
   });
   if (res.status === 404) return null;
   const release = await res.json();
+  return releaseLayout(release);
+}
+
+export function releaseLayout(release) {
   check(!release.draft && !release.prerelease && release.tag_name === 'global', 'Expected published global');
   const assets = new Map(release.assets.map(a => [a.name, a]));
+  check(assets.size === release.assets.length && release.name === 'TuyaOpen CLI', 'Unexpected release title or duplicate asset');
+  const body = release.body.replaceAll(origin, mirror).trim();
+  const legacy = /^## TuyaOpen CLI v(\d+\.\d+\.\d+)\s*$/m.exec(body)?.[1];
+  const markers = [...assets.keys()].filter(name => marker.test(name));
+  check(legacy ? markers.length === 0 : body === sentence && markers.length === 1, 'Incomplete version switch');
+  const version = legacy ?? marker.exec(markers[0])[1];
+  const files = [...archives, 'install.ps1', 'install.sh', ...markers, index];
   for (const name of files) {
     const a = assets.get(name);
+    if (marker.test(name)) {
+      check(a?.state === 'uploaded' && a.size === 0 && a.digest === 'sha256:' + sha(''), 'Invalid version marker');
+      continue;
+    }
     check(a?.state === 'uploaded' && /^sha256:[a-f0-9]{64}$/.test(a.digest) &&
       a.size > 0 && a.size <= (archives.includes(name) ? 256 : 16) * 1024 * 1024,
     'Incomplete GitHub asset ' + name);
   }
-  const body = release.body.replaceAll(origin, mirror).trim();
-  const version = /^## TuyaOpen CLI v(\d+\.\d+\.\d+)\s*$/m.exec(body)?.[1];
-  check(version && release.name === 'TuyaOpen CLI', 'Unexpected release title or version');
-  const fingerprint = sha(JSON.stringify([release.id, body, files.map(n => assets.get(n).digest)]));
-  return { assets, body, version, fingerprint };
+  const digests = files.map(n => legacy ? assets.get(n).digest : [n, assets.get(n).digest]);
+  const fingerprint = sha(JSON.stringify([release.id, body, digests]));
+  return { assets, body, version, fingerprint, files, legacy };
 }
 
 function seedEmptyRepository() {
@@ -134,7 +157,7 @@ async function readFile(base, name, expected) {
   return data;
 }
 
-async function sync() {
+export async function sync(send = uploadFile, wait = sleep) {
   // The fixed global tag still runs its original 35-minute job. Let its completion
   // trigger the long-running workflow on master, even for a freshly edited release.
   if (process.env.GITHUB_EVENT_NAME === 'release') {
@@ -148,7 +171,7 @@ async function sync() {
     check(Array.isArray(await gitee('/releases?per_page=1')), 'Gitee access failed');
     console.log('Gitee reachable. No published global release'); return;
   }
-  const {assets, version, body, fingerprint} = src;
+  const {assets, version, body, fingerprint, files, legacy} = src;
   console.log('Checking Gitee release for', version);
   const releases = await gitee('/releases?per_page=100');
   check(Array.isArray(releases) && releases.length < 100, 'Unexpected Gitee release list');
@@ -163,7 +186,13 @@ async function sync() {
     return byName;
   };
   const receipt = list => sha(JSON.stringify([fingerprint, files.map(n => [list.get(n)?.id, list.get(n)?.size])]));
-  const description = list => body + '\n\n<!-- mirror-sha256 ' + receipt(list) + ' -->';
+  const receiptPath = process.env.GITEE_RECEIPT_PATH;
+  let cachedReceipt;
+  if (!legacy && receiptPath) {
+    try { cachedReceipt = readFileSync(receiptPath, 'utf8'); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+  const description = list => !legacy ? body : body + '\n\n<!-- mirror-sha256 ' + receipt(list) + ' -->';
   const previous = await attachments();
   console.log('Existing attachments:', previous.size);
   const fillName = archives[platforms.indexOf(fillPlatform)];
@@ -175,8 +204,14 @@ async function sync() {
     }
   }
   if (process.env.GITHUB_EVENT_NAME !== 'workflow_dispatch' && release &&
-      files.every(n => previous.has(n)) && release.body.trim().replaceAll('\r\n','\n') === description(previous)) {
-    console.log('Already synchronized', version); return;
+      !obsoleteMarkers(previous, files).length && files.every(n => previous.has(n)) &&
+      release.body.trim().replaceAll('\r\n','\n') === description(previous)) {
+    // The current release body carries no hidden metadata. A cache miss
+    // falls through to full byte verification, never to a size-only match.
+    if (legacy || cachedReceipt === receipt(previous)) {
+      console.log('Already synchronized', version);
+      return;
+    }
   }
 
   // Check all source bytes before changing any destination files.
@@ -204,7 +239,7 @@ async function sync() {
   if (!release) {
     seedEmptyRepository();
     for (const delay of [0, 15000]) {
-      await sleep(delay);
+      await wait(delay);
       try {
         release = await gitee('/releases', 'POST', {...fields, target_commitish:'master', body});
       } catch (err) {
@@ -217,22 +252,27 @@ async function sync() {
     check(release?.name === fields.name && release.tag_name === fields.tag_name, 'Could not create the global release');
   }
   const path = '/releases/' + id(release.id);
-  async function upload(name, bytes) {
+  const uploaded = new Map();
+  async function upload(name, bytes, track = false) {
     const expected = { size:bytes.length, digest:'sha256:' + sha(bytes) };
     console.log('Uploading', name);
     for (const delay of [0, 5000, 15000]) {
-      await sleep(delay);
+      await wait(delay);
       try {
-        await uploadFile(path + '/attach_files', {name, bytes}, delay === 15000);
+        const created = await send(path + '/attach_files', {name, bytes}, delay === 15000);
+        if (track) uploaded.set(name, created);
         break;
       } catch (err) {
         console.log(err.message);
-        if ((await attachments()).has(name)) break;
+        if ((await attachments()).has(name)) {
+          if (track) uploaded.set(name, undefined);
+          break;
+        }
         if (delay === 15000 || !/ (5\d\d|429|TimeoutError|ECONNRESET)$/.test(err.message)) throw err;
       }
     }
     for (const delay of [2000,8000,20000]) {
-      await sleep(delay);
+      await wait(delay);
       if (await readFile(mirror, name, expected)) {
         console.log('Verified', name);
         return;
@@ -248,18 +288,19 @@ async function sync() {
   }
 
   // Gitee does not support an atomic swap. Keep originals until the whole batch verifies.
+  let verifiedReceipt;
   const rollback = new Map();
   async function replace(name) {
     const old = previous.get(name);
     if (old) {
       const res = await request(mirror + name);
       const bytes = Buffer.from(await res.arrayBuffer());
-      check(bytes.length && bytes.length === Number(old.size), 'Could not preserve ' + name);
+      check((bytes.length || marker.test(name)) && bytes.length === Number(old.size), 'Could not preserve ' + name);
       if ('sha256:' + sha(bytes) === assets.get(name).digest) return;
       rollback.set(name, bytes);
       await gitee(path + '/attach_files/' + id(old.id), 'DELETE');
     }
-    await upload(name, contents.get(name));
+    await upload(name, contents.get(name), true);
   }
   try {
     const result = await Promise.allSettled(archives.map(replace));
@@ -269,22 +310,47 @@ async function sync() {
     const final = await attachments();
     check(files.every(n => final.has(n)), 'Incomplete Gitee release');
     check((await github())?.fingerprint === fingerprint, 'Source changed during sync');
+    verifiedReceipt = receipt(final);
     const updated = await gitee(path, 'PATCH', {...fields, body:description(final)});
     check(updated.tag_name === 'global' && updated.body.trim().replaceAll('\r\n','\n') === description(final), 'Gitee metadata mismatch');
   } catch (error) {
     const failed = [];
-    for (const [name, bytes] of rollback) {
+    // Include additions even if their public read-back failed. Recover in reverse order.
+    const changed = new Set([...rollback.keys(), ...uploaded.keys()]);
+    for (const name of [...changed].reverse()) {
       try {
         const now = (await attachments()).get(name);
-        if (now?.id === previous.get(name).id) continue;
+        const bytes = rollback.get(name);
+        if (bytes && now?.id === previous.get(name).id) continue;
+        if (now && now.id !== id(uploaded.get(name))) {
+          failed.push(name);
+          continue;
+        }
         if (now) await gitee(path + '/attach_files/' + id(now.id), 'DELETE');
-        await upload(name, bytes);
+        if (bytes) await upload(name, bytes);
       } catch { failed.push(name); }
     }
     if (failed.length) console.error('Recovery incomplete, rerun sync for', failed.join(', '));
     throw error;
   }
-  console.log('Verified all seven files for TuyaOpen CLI', version);
+  // Prune only after a successful switch. An interrupted cleanup is safe to retry.
+  const obsolete = obsoleteMarkers(previous, files);
+  if (obsolete.length) {
+    check((await github())?.fingerprint === fingerprint, 'Source changed before marker cleanup');
+    const live = await attachments();
+    for (const old of obsolete) {
+      check(live.get(old.name)?.id === old.id, 'Version marker changed during sync');
+      await gitee(path + '/attach_files/' + id(old.id), 'DELETE');
+    }
+    const current = await attachments();
+    check(files.every(n => current.has(n)) && !obsoleteMarkers(current, files).length, 'Marker cleanup incomplete');
+  }
+  if (receiptPath && !legacy) {
+    const current = await attachments();
+    check(verifiedReceipt === receipt(current), 'Attachments changed before receipt');
+    writeFileSync(receiptPath, verifiedReceipt);
+  }
+  console.log('Verified', files.length, 'files for TuyaOpen CLI', version);
 }
 
-sync().catch(error => { console.error(secret ? error.message.replaceAll(secret, '***') : 'Missing secret'); process.exitCode = 1; });
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) sync().catch(error => { console.error(secret ? error.message.replaceAll(secret, '***') : 'Missing secret'); process.exitCode = 1; });

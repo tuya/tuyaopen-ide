@@ -1,0 +1,51 @@
+TuyaOpen IDE and CLI Noncommercial Binary License
+
+1. Scope
+
+This license covers only the proprietary portions of the TuyaOpen IDE,
+TuyaOpen CLI and accompanying runtime binaries distributed with these
+terms (the "Software"). The copyright holders grant the permission below
+only to the extent they own or control the applicable rights.
+
+2. Permitted use
+
+If you accept these terms, you may install and run the Software on devices
+you control solely for your own personal, noncommercial learning, evaluation
+and hobby projects. This permission is limited, nonexclusive, nontransferable
+and nonsublicensable. You may make only the copies necessary to install and
+run the Software for those purposes.
+
+3. Restrictions
+
+Any other use requires prior written permission from the rights holders.
+In particular, you may not:
+
+- Use the Software for a business, an employer or a client, including
+  internal operations, product development for sale, paid consulting,
+  manufacturing, commercial testing, training or hosted services, even
+  when no fee is charged for access to the Software.
+- Share, publish, redistribute, sell, rent, lend, sublicense, bundle or
+  otherwise make the Software available to anyone else.
+- Modify, translate, adapt, create derivative works of, reverse engineer,
+  decompile or disassemble the Software, or remove proprietary notices.
+
+These restrictions apply only to the extent permitted by applicable law.
+All rights not expressly granted are reserved.
+
+4. Exclusions and existing rights
+
+Separate licenses continue to govern third-party and open-source components,
+including any portions licensed under Apache License 2.0. These terms do not
+limit rights already granted under another license or rights that applicable
+law does not allow the parties to waive. They do not change the licenses of
+source code, TuyaOS IDE, SDKs, project templates or your own project files.
+For earlier releases, consult the terms supplied with that release.
+
+5. Termination and disclaimers
+
+Permission ends automatically if you breach these terms. Upon termination,
+stop using the Software and delete the copies covered by this license,
+subject to applicable law. To the fullest extent permitted by law, the
+Software is supplied as is, without warranties, support or an obligation to
+provide updates. To that same extent, the rights holders disclaim liability
+for loss or damage arising from use of the Software.
