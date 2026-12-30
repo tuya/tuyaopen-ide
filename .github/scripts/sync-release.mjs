@@ -61,7 +61,7 @@ async function uploadFile(path, {name, bytes}, lastAttempt) {
     // Drop connections that cannot finish this file before the timeout.
     const { seconds:uploadTimeout, speed:minimumSpeed } = uploadWindow(bytes.length, lastAttempt);
     console.log('Upload window', name, uploadTimeout, 'seconds, minimum', minimumSpeed, 'B/s');
-    const child = spawn('curl', ['-q', '--silent', '--show-error', '--output', '/dev/null',
+    const child = spawn('curl', ['-q', '--silent', '--show-error', '--output', 'response.json',
       '--write-out', '%{http_code} %{size_upload} %{speed_upload}', '--http1.1',
       '--connect-timeout', '30', '--max-time', String(uploadTimeout), '--speed-limit', String(minimumSpeed), '--speed-time', '180',
       '--form', 'access_token=<-', '--form', 'file=@' + name, api + path],
@@ -78,6 +78,11 @@ async function uploadFile(path, {name, bytes}, lastAttempt) {
     console.log(name, 'HTTP', status, 'bytes', size, 'B/s', speed);
     if (code) throw new Error('Upload transport failed: curl ' + code + ' ECONNRESET');
     check(/^2\d\d$/.test(status), 'Upload failed HTTP ' + status);
+    // A matching filename alone cannot establish ownership for rollback.
+    try {
+      const row = JSON.parse(readFileSync(join(dir,'response.json'),'utf8'));
+      if (row.name === name) return id(row.id);
+    } catch { /* An unconfirmed upload can be verified but must never be deleted. */ }
   } finally { rmSync(dir, {recursive:true,force:true}); }
 }
 
@@ -152,7 +157,7 @@ async function readFile(base, name, expected) {
   return data;
 }
 
-export async function sync() {
+export async function sync(send = uploadFile, wait = sleep) {
   // The fixed global tag still runs its original 35-minute job. Let its completion
   // trigger the long-running workflow on master, even for a freshly edited release.
   if (process.env.GITHUB_EVENT_NAME === 'release') {
@@ -234,7 +239,7 @@ export async function sync() {
   if (!release) {
     seedEmptyRepository();
     for (const delay of [0, 15000]) {
-      await sleep(delay);
+      await wait(delay);
       try {
         release = await gitee('/releases', 'POST', {...fields, target_commitish:'master', body});
       } catch (err) {
@@ -247,22 +252,27 @@ export async function sync() {
     check(release?.name === fields.name && release.tag_name === fields.tag_name, 'Could not create the global release');
   }
   const path = '/releases/' + id(release.id);
-  async function upload(name, bytes) {
+  const uploaded = new Map();
+  async function upload(name, bytes, track = false) {
     const expected = { size:bytes.length, digest:'sha256:' + sha(bytes) };
     console.log('Uploading', name);
     for (const delay of [0, 5000, 15000]) {
-      await sleep(delay);
+      await wait(delay);
       try {
-        await uploadFile(path + '/attach_files', {name, bytes}, delay === 15000);
+        const created = await send(path + '/attach_files', {name, bytes}, delay === 15000);
+        if (track) uploaded.set(name, created);
         break;
       } catch (err) {
         console.log(err.message);
-        if ((await attachments()).has(name)) break;
+        if ((await attachments()).has(name)) {
+          if (track) uploaded.set(name, undefined);
+          break;
+        }
         if (delay === 15000 || !/ (5\d\d|429|TimeoutError|ECONNRESET)$/.test(err.message)) throw err;
       }
     }
     for (const delay of [2000,8000,20000]) {
-      await sleep(delay);
+      await wait(delay);
       if (await readFile(mirror, name, expected)) {
         console.log('Verified', name);
         return;
@@ -290,7 +300,7 @@ export async function sync() {
       rollback.set(name, bytes);
       await gitee(path + '/attach_files/' + id(old.id), 'DELETE');
     }
-    await upload(name, contents.get(name));
+    await upload(name, contents.get(name), true);
   }
   try {
     const result = await Promise.allSettled(archives.map(replace));
@@ -305,12 +315,19 @@ export async function sync() {
     check(updated.tag_name === 'global' && updated.body.trim().replaceAll('\r\n','\n') === description(final), 'Gitee metadata mismatch');
   } catch (error) {
     const failed = [];
-    for (const [name, bytes] of rollback) {
+    // Include additions even if their public read-back failed. Recover in reverse order.
+    const changed = new Set([...rollback.keys(), ...uploaded.keys()]);
+    for (const name of [...changed].reverse()) {
       try {
         const now = (await attachments()).get(name);
-        if (now?.id === previous.get(name).id) continue;
+        const bytes = rollback.get(name);
+        if (bytes && now?.id === previous.get(name).id) continue;
+        if (now && now.id !== id(uploaded.get(name))) {
+          failed.push(name);
+          continue;
+        }
         if (now) await gitee(path + '/attach_files/' + id(now.id), 'DELETE');
-        await upload(name, bytes);
+        if (bytes) await upload(name, bytes);
       } catch { failed.push(name); }
     }
     if (failed.length) console.error('Recovery incomplete, rerun sync for', failed.join(', '));
