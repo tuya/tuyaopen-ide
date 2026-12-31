@@ -6,7 +6,7 @@ and the staging and previous release names under workflow control. A staging
 prerelease can be incomplete. Distribute only the fixed `global` URLs.
 
 The source consists of four archives, two installers and `runtime-index.json`.
-The verified index supplies the version. Release notes are display text.
+The verified index supplies the runtime version in `runtimeVersion` and the CLI version in `components.openCli`. The CLI and runtime can have different versions. Release notes are display text.
 The job validates both installer pins and every platform digest before promotion.
 
 ## What to expect during a sync
