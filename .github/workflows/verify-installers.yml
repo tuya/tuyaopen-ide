@@ -45,8 +45,8 @@ jobs:
           $result = powershell.exe -NoProfile -NonInteractive -Command 'tuyaopen-cli --version' | ConvertFrom-Json
           $index = irm https://github.com/tuya/tuyaopen-ide/releases/download/global/runtime-index.json
           if ($index -is [string]) { $index = $index | ConvertFrom-Json }
-          if (!$result.ok -or !$index.runtimeVersion -or $result.data.version -ne $index.runtimeVersion -or
-              $index.components.openCli -ne $index.runtimeVersion) { throw 'Unexpected CLI or runtime version' }
+          if (!$result.ok -or $index.runtimeVersion -notmatch '^\d+\.\d+\.\d+$' -or
+              $index.components.openCli -notmatch '^\d+\.\d+\.\d+$' -or $result.data.version -ne $index.components.openCli) { throw 'Unexpected CLI or runtime version' }
           $installer | iex
           $again = powershell.exe -NoProfile -NonInteractive -Command 'tuyaopen-cli --version' | ConvertFrom-Json
           if (!$again.ok -or $again.data.version -ne $result.data.version) { throw 'Reinstall changed the active version' }
@@ -61,7 +61,7 @@ jobs:
           sh "$installer"
           export PATH="$HOME/.tuya-emb/bin:$PATH"
           version=$(curl -fsSL https://github.com/tuya/tuyaopen-ide/releases/download/global/runtime-index.json |
-            jq -er 'select(.runtimeVersion == .components.openCli) | .runtimeVersion | strings | select(length > 0)')
+            jq -er 'select(.runtimeVersion | strings | test("^[0-9]+[.][0-9]+[.][0-9]+$")) | .components.openCli | strings | select(test("^[0-9]+[.][0-9]+[.][0-9]+$"))')
           tuyaopen-cli --version | jq -e --arg v "$version" '.ok and .data.version == $v'
           sh "$installer"
           tuyaopen-cli --version | jq -e --arg v "$version" '.ok and .data.version == $v'

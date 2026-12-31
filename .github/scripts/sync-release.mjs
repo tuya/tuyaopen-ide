@@ -259,8 +259,10 @@ export async function sync(send = uploadFile, wait = sleep) {
   }
   const manifest = JSON.parse(await download(index));
   const version = manifest.runtimeVersion;
-  check(typeof version === 'string' && /^\d+\.\d+\.\d+$/.test(version) &&
-    manifest.components?.openCli === version, 'Mixed release versions');
+  const cliVersion = manifest.components?.openCli;
+  for (const value of [version, cliVersion]) {
+    check(typeof value === 'string' && /^\d+\.\d+\.\d+$/.test(value), 'Invalid release version');
+  }
   platforms.forEach((platform,i) => {
     const item = manifest.platforms?.[platform], file = assets.get(archives[i]);
     check(item?.file === file.name && item.bytes === file.size && 'sha256:' + item.sha256 === file.digest,
@@ -279,7 +281,7 @@ export async function sync(send = uploadFile, wait = sleep) {
   const assertSource = async () => check((await github())?.fingerprint === fingerprint,'Source changed during sync');
   const save = (release,list) => {
     if (receiptPath) writeFileSync(receiptPath,receipt(release,list));
-    console.log('Verified',files.length,'files for TuyaOpen CLI',version);
+    console.log('Verified',files.length,'files for TuyaOpen CLI',cliVersion);
   };
   if (!fillName && live && complete(previous)) {
     const before = receipt(live,previous);

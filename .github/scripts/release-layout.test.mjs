@@ -186,8 +186,13 @@ test('keeps the entire old download set live through upload, resumes, and reuses
   assert.equal(s.live().id, 1);
   assert.equal(s.releases.length, 2);
 });
+test('syncs a new runtime with an independently versioned CLI', async (t) => {
+  const s = await fixture(t, { ...manifest, runtimeVersion: '1.4.1', components: { openCli: '0.1.0' } });
+  await s.run();
+  assert.ok(s.writes.length > 0);
+});
 test('invalid component version fails before any writes', async (t) => {
-  const s = await fixture(t, { ...manifest, components: { openCli: '2.0.0' } });
+  const s = await fixture(t, { ...manifest, components: { openCli: 'invalid' } });
   await assert.rejects(s.run(), /version/i);
   assert.deepEqual(s.writes, []);
 });
